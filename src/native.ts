@@ -39,7 +39,7 @@ interface Running {
     peaks: number[];
     /** Whether the player last saw the recorder taking audio */
     recorderMoving: boolean | null;
-    /** When the player's stream started arriving, null while it has none */
+    /** When this player first got audio, null if it never has */
     streamSince: number | null;
     /** Since the last update: how often the player ran out of audio, and the longest it waited for a frame (ms) */
     ranOut: number;
@@ -54,8 +54,8 @@ interface Running {
 export interface Status {
     error: string | null;
     /**
-     * For every person whose player has been receiving (and so playing) their stream for a second
-     * or more: the loudest sample of the last ~2 s (0 = silence)
+     * For every person whose player got their stream a second or more ago: the loudest sample
+     * of the last ~2 s (0 = silence, -1 = nothing arrived, as when they are muted)
      */
     levels: Record<string, number>;
     /** For the same people: how long their player has had the stream, in ms */
@@ -268,8 +268,8 @@ async function start(p: Person, pids: string, device: string) {
         for (const m of String(d).matchAll(/^A ([01])/gm)) r.recorderMoving = m[1] === "1";
         for (const m of String(d).matchAll(/^L (-?\d+)/gm)) {
             r.peaks.push(Number(m[1]));
-            if (Number(m[1]) < 0) r.streamSince = null;
-            else r.streamSince ??= Date.now();
+            // Kept once it has started: a muted person sends nothing, and that isn't a lost stream
+            if (Number(m[1]) >= 0) r.streamSince ??= Date.now();
         }
         for (const m of String(d).matchAll(/^U (\d+) (\d+) (\d+)/gm)) {
             r.ranOut += Number(m[1]);

@@ -132,8 +132,10 @@ function peopleIn(channelId: string) {
             // Decides the folder the app runs from (clips-on or clips-off). Your own voice is yours
             // to record; everyone else, bots included, goes by what Discord would do by itself.
             const allowsClips = id === selfId || !!ClipsStore.isVoiceRecordingAllowedForUser?.(id);
-            // The volume you set for them in Discord (100 = normal, up to 200), played by their app
-            const volume: number = (MediaEngineStore as any).getLocalVolume?.(id) ?? 100;
+            // The volume you set for them in Discord (100 = normal, up to 200), played by their app.
+            // While Discord is the one playing them their app plays at 0, so they are never heard
+            // twice. (Discord never plays your own voice, so your own app is not held back.)
+            const volume: number = id === selfId || silenced.has(id) ? (MediaEngineStore as any).getLocalVolume?.(id) ?? 100 : 0;
             return { id, name: user?.username ?? "", avatar: user?.avatar ?? null, allowsClips, volume };
         });
 }
@@ -229,18 +231,23 @@ function applySilence(levels: Record<string, number>, streamFor: Record<string, 
     // `levels` only has the people whose app is receiving their stream right now
     for (const id of Object.keys(levels)) {
         if (id === selfId) continue;
+        // No audio at all (below 0) while Discord shows them talking counts double: silence can
+        // be a quiet moment, nothing arriving can't. Nothing arriving while they don't talk is
+        // normal (they are muted) and their app keeps them.
         if (levels[id] >= SILENT_BELOW || (streamFor[id] ?? 0) < GRACE_MS) missed.delete(id);
-        else if (SpeakingStore.isSpeaking?.(id)) missed.set(id, (missed.get(id) ?? 0) + 1);
+        else if (SpeakingStore.isSpeaking?.(id)) missed.set(id, (missed.get(id) ?? 0) + (levels[id] < 0 ? 2 : 1));
         if ((missed.get(id) ?? 0) >= GIVE_BACK_AFTER_TICKS) {
-            reasons.set(id, "Discord shows them talking but their app hears silence");
+            reasons.set(id, levels[id] < 0 ? "Discord shows them talking but no audio reaches their app" : "Discord shows them talking but their app hears silence");
             continue;
         }
         want.add(id);
     }
     // Every tick, not only on changes: Discord sets its own value again now and then
     // `silenced` is updated first: holdSilence reads it
+    let changed = false;
     for (const id of want) {
         const already = silenced.has(id);
+        changed ||= !already;
         if (!already) logger.info(`${nameOf(id)}: their app plays them now, Discord is set to 0`);
         silenced.add(id);
         setDiscordSilent(id, true, already);
@@ -248,10 +255,15 @@ function applySilence(levels: Record<string, number>, streamFor: Record<string, 
     for (const id of [...silenced]) {
         if (want.has(id)) continue;
         silenced.delete(id);
+        changed = true;
         setDiscordSilent(id, false);
-        if (inCall.has(id)) logger.warn(`${nameOf(id)}: Discord plays them now (${reasons.get(id) ?? "their app stopped getting their audio"})`);
+        if (inCall.has(id)) logger.warn(`${nameOf(id)}: Discord plays them now (${reasons.get(id) ?? "their app isn't running or has no stream"})`);
     }
+    // Their app is told its new volume (0 or theirs) now, not at the next tick
+    if (changed) tickAgain = true;
 }
+/** Set when the next tick shouldn't wait its turn */
+let tickAgain = false;
 
 /**
  * The device Discord itself plays voices on, as the start of its name (which is what the player
@@ -332,6 +344,8 @@ async function tick() {
         logger.error("Tick failed", e);
     } finally {
         busy = false;
+        if (tickAgain && timer) setTimeout(tick, 0);
+        tickAgain = false;
     }
 }
 
