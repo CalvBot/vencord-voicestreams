@@ -72,15 +72,12 @@ let lastInit = 0;
 const silenced = new Set<string>();
 /** How many ticks someone was talking while their app heard nothing, since it last heard them */
 const missed = new Map<string, number>();
-/**
- * People in the call that Discord is playing again, and why. Each change is written to the log
- * with its time: going from their app to Discord or back is heard as a cut or a doubled moment.
- */
-const givenBack = new Map<string, string>();
 const nameOf = (id: string) => UserStore.getUser(id)?.username ?? id;
 /** Loudest sample (of 32767) under which a stream counts as silent */
 const SILENT_BELOW = 30;
 const GIVE_BACK_AFTER_TICKS = 3;
+/** A player that got its stream less than this long ago isn't judged yet: it may not have heard them so far */
+const GRACE_MS = 10_000;
 
 /** When each person was last asked for again because their app had no stream */
 const askedAgain = new Map<string, number>();
@@ -196,11 +193,15 @@ function holdSilence(c: any) {
  * and UI don't change. It is done with the volume, not a mute: a muted person's stream stops
  * arriving (Discord stops decoding them), while at volume 0 it keeps arriving at full level.
  */
-function setDiscordSilent(id: string, silent: boolean) {
+function setDiscordSilent(id: string, silent: boolean, already = false) {
     engine().eachConnection?.((c: any) => {
         if (c.context !== "default") return;
         holdSilence(c);
         if (silent) {
+            // Nothing should have changed it since the last tick. If something did, the person was
+            // playing from Discord and their app at once, so it goes in the log.
+            const now = c.localVolumes?.[id];
+            if (already && now != null && now !== 0) logger.warn(`${nameOf(id)}: Discord's volume for them was ${now} instead of 0, set to 0 again`);
             c.setLocalVolume(id, 0);
         } else {
             // Back to the volume Discord's settings have for them (100 = normal)
@@ -210,21 +211,25 @@ function setDiscordSilent(id: string, silent: boolean) {
 }
 
 /**
- * Stops Discord playing the people whose own app is playing them, so each is heard once. Discord
- * keeps playing everyone else: you, people whose app has no stream or isn't working, and anything
- * that isn't a voice, like a screen share's sound.
+ * Decides for each person who plays them: their own app, or Discord. Never both: Discord is set to
+ * 0 for a person only while their app has had their stream for a second or more, and gets its
+ * volume back as soon as it hasn't. Discord keeps playing everyone else: you, people whose app
+ * has no stream or isn't working, and anything that isn't a voice, like a screen share's sound.
  *
- * If Discord says someone is talking while their app hears nothing for a few seconds,
- * Discord plays them again until their app hears them.
+ * If Discord shows someone talking while their app hears only silence for a few seconds, Discord
+ * plays them until their app hears them, and then the app takes over again.
+ *
+ * Every switch, either way, is written to the log with its time: a switch is heard as a cut or
+ * as a doubled moment.
  */
-function applySilence(levels: Record<string, number>, inCall: Set<string>) {
+function applySilence(levels: Record<string, number>, streamFor: Record<string, number>, inCall: Set<string>) {
     const selfId = UserStore.getCurrentUser()?.id;
     const want = new Set<string>();
     const reasons = new Map<string, string>();
     // `levels` only has the people whose app is receiving their stream right now
     for (const id of Object.keys(levels)) {
         if (id === selfId) continue;
-        if (levels[id] >= SILENT_BELOW) missed.delete(id);
+        if (levels[id] >= SILENT_BELOW || (streamFor[id] ?? 0) < GRACE_MS) missed.delete(id);
         else if (SpeakingStore.isSpeaking?.(id)) missed.set(id, (missed.get(id) ?? 0) + 1);
         if ((missed.get(id) ?? 0) >= GIVE_BACK_AFTER_TICKS) {
             reasons.set(id, "Discord shows them talking but their app hears silence");
@@ -232,30 +237,19 @@ function applySilence(levels: Record<string, number>, inCall: Set<string>) {
         }
         want.add(id);
     }
-    // Someone whose app played them and now has no stream (or no app) is played by Discord too
-    for (const id of silenced) if (inCall.has(id) && !want.has(id) && !reasons.has(id)) reasons.set(id, "their app stopped getting their audio");
-    for (const [id, reason] of reasons) {
-        if (givenBack.get(id) === reason) continue;
-        givenBack.set(id, reason);
-        logger.warn(`${nameOf(id)}: Discord plays them again (${reason})`);
-    }
-    for (const id of [...givenBack.keys()]) {
-        if (reasons.has(id)) continue;
-        // Still played by Discord until their app is back (a lost stream), or they left
-        if (!want.has(id) && inCall.has(id)) continue;
-        givenBack.delete(id);
-        if (want.has(id)) logger.info(`${nameOf(id)}: their app plays them again`);
-    }
     // Every tick, not only on changes: Discord sets its own value again now and then
     // `silenced` is updated first: holdSilence reads it
     for (const id of want) {
+        const already = silenced.has(id);
+        if (!already) logger.info(`${nameOf(id)}: their app plays them now, Discord is set to 0`);
         silenced.add(id);
-        setDiscordSilent(id, true);
+        setDiscordSilent(id, true, already);
     }
     for (const id of [...silenced]) {
         if (want.has(id)) continue;
         silenced.delete(id);
         setDiscordSilent(id, false);
+        if (inCall.has(id)) logger.warn(`${nameOf(id)}: Discord plays them now (${reasons.get(id) ?? "their app stopped getting their audio"})`);
     }
 }
 
@@ -274,7 +268,7 @@ function outputDevice() {
 function leave() {
     if (!channel) return;
     channel = null;
-    applySilence({}, new Set());
+    applySilence({}, {}, new Set());
     missed.clear();
     askedAgain.clear();
     applyOverrides([]);
@@ -307,7 +301,7 @@ async function tick() {
         }
         const status = await Native.update(outputDevice(), people);
         report(status.error);
-        applySilence(status.levels, new Set(people.map(p => p.id)));
+        applySilence(status.levels, status.streamFor ?? {}, new Set(people.map(p => p.id)));
         for (const [id, g] of Object.entries(status.gaps ?? {})) {
             logger.warn(g.ranOut
                 ? `${nameOf(id)}: their app ran out of audio ${g.ranOut}x (waited up to ${g.longestWait} ms for a frame; buffer now ${g.bufferMs} ms)`

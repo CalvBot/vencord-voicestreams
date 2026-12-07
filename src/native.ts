@@ -39,6 +39,8 @@ interface Running {
     peaks: number[];
     /** Whether the player last saw the recorder taking audio */
     recorderMoving: boolean | null;
+    /** When the player's stream started arriving, null while it has none */
+    streamSince: number | null;
     /** Since the last update: how often the player ran out of audio, and the longest it waited for a frame (ms) */
     ranOut: number;
     longestWait: number;
@@ -51,8 +53,13 @@ interface Running {
 
 export interface Status {
     error: string | null;
-    /** For every person whose player is receiving their stream: the loudest sample of the last ~2 s (0 = silence) */
+    /**
+     * For every person whose player has been receiving (and so playing) their stream for a second
+     * or more: the loudest sample of the last ~2 s (0 = silence)
+     */
     levels: Record<string, number>;
+    /** For the same people: how long their player has had the stream, in ms */
+    streamFor: Record<string, number>;
     /** False when the players agree that the recorder has stopped taking audio; null if none can tell yet */
     recorderMoving: boolean | null;
     /** People whose player ran out of audio (heard as a gap) since the last update, or waited over 150 ms for a frame */
@@ -241,13 +248,16 @@ async function start(p: Person, pids: string, device: string) {
     await mkdir(join(DIR, "volume"), { recursive: true });
     // Written before it starts, so it never reads a number left over from an earlier call
     await writeFile(volumeFile(p.id), String(p.volume));
+    // One app per person, whatever happened before: a copy left running (it could not be stopped,
+    // or was started by hand) would play them a second time
+    await promisify(execFile)("taskkill", ["/F", "/IM", name], { windowsHide: true }).catch(() => { });
     const proc = spawn(exe, ["--detach", pids, p.id], {
         cwd: DIR,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
         env: { ...process.env, VOICESTREAMS_DEVICE: device, VOICESTREAMS_OWNER: String(process.pid), VOICESTREAMS_VOLUME: String(p.volume), VOICESTREAMS_VOLUME_FILE: volumeFile(p.id) },
     });
-    const r: Running = { app: appKey(p), volume: p.volume, args: `${pids}|${device}`, peaks: [], recorderMoving: null, ranOut: 0, longestWait: 0, bufferMs: 0, pid: null, stopped: false };
+    const r: Running = { app: appKey(p), volume: p.volume, args: `${pids}|${device}`, peaks: [], recorderMoving: null, streamSince: null, ranOut: 0, longestWait: 0, bufferMs: 0, pid: null, stopped: false };
     running.set(p.id, r);
     proc.stdout!.on("data", d => {
         const pid = /^P (\d+)/m.exec(String(d));
@@ -256,7 +266,11 @@ async function start(p: Person, pids: string, device: string) {
             if (r.stopped) end(r);
         }
         for (const m of String(d).matchAll(/^A ([01])/gm)) r.recorderMoving = m[1] === "1";
-        for (const m of String(d).matchAll(/^L (-?\d+)/gm)) r.peaks.push(Number(m[1]));
+        for (const m of String(d).matchAll(/^L (-?\d+)/gm)) {
+            r.peaks.push(Number(m[1]));
+            if (Number(m[1]) < 0) r.streamSince = null;
+            else r.streamSince ??= Date.now();
+        }
         for (const m of String(d).matchAll(/^U (\d+) (\d+) (\d+)/gm)) {
             r.ranOut += Number(m[1]);
             r.bufferMs = Number(m[2]);
@@ -285,7 +299,7 @@ export async function update(e: IpcMainInvokeEvent, device: string, inCall: Pers
         for (const id of [...running.keys()]) stop(id);
         failedAt.clear();
         lastError = null;
-        return { error: null, levels: {}, recorderMoving: null, gaps: {} };
+        return { error: null, levels: {}, streamFor: {}, recorderMoving: null, gaps: {} };
     }
     await build();
     // The streams are named after the process that hosts the voice engine (this window's renderer)
@@ -316,14 +330,20 @@ export async function update(e: IpcMainInvokeEvent, device: string, inCall: Pers
     if (running.size === want.size) lastError = null;
     const levels: Record<string, number> = {};
     // Only players whose stream is arriving right now (their latest report isn't "no stream")
-    for (const [id, r] of running) if (r.peaks.length && r.peaks[r.peaks.length - 1] >= 0) levels[id] = Math.max(...r.peaks);
+    const streamFor: Record<string, number> = {};
+    for (const [id, r] of running) {
+        // Not in its first second: Discord goes silent for a person only once their player is playing them
+        if (r.streamSince == null || now - r.streamSince < 1000) continue;
+        levels[id] = Math.max(...r.peaks);
+        streamFor[id] = now - r.streamSince;
+    }
     const gaps: Status["gaps"] = {};
     for (const [id, r] of running) {
         if (r.ranOut || r.longestWait > 150) gaps[id] = { ranOut: r.ranOut, longestWait: r.longestWait, bufferMs: r.bufferMs };
         r.ranOut = r.longestWait = 0;
     }
     const seen = [...running.values()].map(r => r.recorderMoving).filter(m => m != null);
-    return { error, levels, recorderMoving: seen.length ? seen.some(Boolean) : null, gaps };
+    return { error, levels, streamFor, recorderMoving: seen.length ? seen.some(Boolean) : null, gaps };
 }
 
 /** Discord's own window handle, as Discord writes it in a clips source id ("window:<hwnd>"). */
