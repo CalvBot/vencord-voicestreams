@@ -279,15 +279,20 @@ function outputDevice() {
     return name.slice(0, 31);
 }
 
-function leave() {
+/**
+ * @param moving going straight into another call. The recorder then keeps running: stopped and
+ *   started in the same moment it still counts as running, isn't started, and everyone's audio
+ *   stands still until the stall check starts it seconds later.
+ */
+function leave(moving = false) {
     if (!channel) return;
     channel = null;
     applySilence({}, {}, new Set());
     missed.clear();
     askedAgain.clear();
     applyOverrides([]);
-    stopRecording();
-    logger.info("Left the call");
+    if (!moving) stopRecording();
+    logger.info(moving ? "Moved to another call" : "Left the call");
 }
 
 function report(error: string | null) {
@@ -300,7 +305,7 @@ async function tick() {
     busy = true;
     try {
         const channelId = SelectedChannelStore.getVoiceChannelId() ?? null;
-        if (channel && channel !== channelId) leave();
+        if (channel && channel !== channelId) leave(!!channelId);
         if (!channelId) {
             await Native.update(outputDevice(), null);
             return;
