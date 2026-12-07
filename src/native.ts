@@ -12,6 +12,7 @@ import { createHash } from "crypto";
 import { BrowserWindow, IpcMainInvokeEvent, nativeImage, net } from "electron";
 import { existsSync } from "fs";
 import { copyFile, mkdir, readFile, rm, writeFile } from "fs/promises";
+import { createServer, Server, Socket } from "net";
 import { join } from "path";
 import { promisify } from "util";
 
@@ -33,6 +34,9 @@ interface Running {
     app: string;
     /** The volume it was last told */
     volume: number;
+    /** The pipe it is told its volume over, and the player's connection to it */
+    volumeServer: Server | null;
+    volumeSockets: Set<Socket>;
     /** Renderer pids and output device it was started with */
     args: string;
     /** The loudest sample in each of the player's last few half-second reports */
@@ -112,11 +116,30 @@ function appKey(p: Person) {
 }
 
 /**
- * Where a running player reads its person's volume from when it changes. A file, because the
- * pipe to a player can't be written once its first copy has exited (see start).
+ * The named pipe a running player gets its person's volume over when it changes. Its own pipe,
+ * because the one a player is started with can't be written once its first copy has exited (see
+ * start). The name has Discord's process id in it, so two Discords don't share one.
  */
-function volumeFile(id: string) {
-    return join(DIR, "volume", `${id}.txt`);
+function volumePipe(id: string) {
+    return `voicestreams-volume-${process.pid}-${id}`;
+}
+
+/** Tells a player its volume, and tells it again whenever it connects. */
+function serveVolume(r: Running, id: string) {
+    r.volumeServer = createServer(socket => {
+        r.volumeSockets.add(socket);
+        socket.on("error", () => { });
+        socket.on("close", () => r.volumeSockets.delete(socket));
+        socket.write(`${r.volume}\n`);
+    });
+    r.volumeServer.on("error", () => { });
+    r.volumeServer.listen("\\\\.\\pipe\\" + volumePipe(id));
+}
+
+function closeVolume(r: Running) {
+    r.volumeServer?.close();
+    for (const socket of r.volumeSockets) socket.destroy();
+    r.volumeSockets.clear();
 }
 
 function stop(id: string) {
@@ -247,9 +270,8 @@ async function start(p: Person, pids: string, device: string) {
     // started (lifelog, OBS) would otherwise pick every person up a second time as part of Discord.
     // The copy keeps the output pipes, exits by itself when Discord is gone, and is stopped by its
     // process id when its person leaves.
-    await mkdir(join(DIR, "volume"), { recursive: true });
-    // Written before it starts, so it never reads a number left over from an earlier call
-    await writeFile(volumeFile(p.id), String(p.volume));
+    // Volumes used to be passed in files here
+    await rm(join(DIR, "volume"), { recursive: true, force: true }).catch(() => { });
     // One app per person, whatever happened before: a copy left running (it could not be stopped,
     // or was started by hand) would play them a second time
     await promisify(execFile)("taskkill", ["/F", "/IM", name], { windowsHide: true }).catch(() => { });
@@ -257,9 +279,10 @@ async function start(p: Person, pids: string, device: string) {
         cwd: DIR,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, VOICESTREAMS_DEVICE: device, VOICESTREAMS_OWNER: String(process.pid), VOICESTREAMS_VOLUME: String(p.volume), VOICESTREAMS_VOLUME_FILE: volumeFile(p.id) },
+        env: { ...process.env, VOICESTREAMS_DEVICE: device, VOICESTREAMS_OWNER: String(process.pid), VOICESTREAMS_VOLUME: String(p.volume), VOICESTREAMS_VOLUME_PIPE: volumePipe(p.id) },
     });
-    const r: Running = { app: appKey(p), volume: p.volume, args: `${pids}|${device}`, peaks: [], recorderMoving: null, streamSince: null, ranOut: 0, longestWait: 0, leftOut: 0, bufferMs: 0, pid: null, stopped: false };
+    const r: Running = { app: appKey(p), volume: p.volume, args: `${pids}|${device}`, peaks: [], recorderMoving: null, streamSince: null, ranOut: 0, longestWait: 0, leftOut: 0, bufferMs: 0, pid: null, stopped: false, volumeServer: null, volumeSockets: new Set() };
+    serveVolume(r, p.id);
     running.set(p.id, r);
     proc.stdout!.on("data", d => {
         const pid = /^P (\d+)/m.exec(String(d));
@@ -285,6 +308,8 @@ async function start(p: Person, pids: string, device: string) {
     proc.stderr!.on("data", d => { stderr = (stderr + d).slice(-500); });
     proc.on("error", e => { stderr = e.message; });
     proc.on("close", code => {
+        // The first copy exits at once and its copy keeps the output pipes, so this is the end of both
+        closeVolume(r);
         if (running.get(p.id) !== r) return; // we stopped it
         running.delete(p.id);
         failedAt.set(p.id, Date.now());
@@ -321,7 +346,7 @@ export async function update(e: IpcMainInvokeEvent, device: string, inCall: Pers
             // Told while it runs: starting it again would drop it from the volume mixer and
             // capture tools, and Discord would play the person meanwhile
             r.volume = p.volume;
-            await writeFile(volumeFile(id), String(p.volume)).catch(() => { });
+            for (const socket of r.volumeSockets) socket.write(`${p.volume}\n`);
         }
     }
     const now = Date.now();
@@ -337,6 +362,8 @@ export async function update(e: IpcMainInvokeEvent, device: string, inCall: Pers
     for (const [id, r] of running) {
         // Not in its first second: Discord goes silent for a person only once their player is playing them
         if (r.streamSince == null || now - r.streamSince < 1000) continue;
+        // It can't be told its volume, so it may be playing at 0: Discord keeps the person
+        if (!r.volumeSockets.size) continue;
         levels[id] = Math.max(...r.peaks);
         streamFor[id] = now - r.streamSince;
     }

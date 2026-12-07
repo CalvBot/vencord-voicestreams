@@ -20,7 +20,7 @@
 // the program that started it. Environment: VOICESTREAMS_DEVICE, the playback device (part of its
 // name; empty or unknown = default), VOICESTREAMS_OWNER, the process id it exits with (Discord),
 // and VOICESTREAMS_VOLUME, 0 to 200 with 100 = as received (later changes are read from the file
-// named by VOICESTREAMS_VOLUME_FILE). It prints "P <its process id>" once, so it can be stopped by id.
+// named by VOICESTREAMS_VOLUME_PIPE). It prints "P <its process id>" once, so it can be stopped by id.
 // Twice a second it prints "L <peak sample value>" so the plugin can tell sound from silence,
 // or "L -1" when no audio arrived at all (no stream, or Discord stopped feeding it),
 // "A 1" or "A 0" for whether the recorder is taking audio at all, and
@@ -188,24 +188,28 @@ static class Player {
     }
 
     // 0 to 200, 100 = as received. Starts from VOICESTREAMS_VOLUME; when it changes the plugin
-    // writes the new number to a file, so the player keeps running (and keeps its place in the
-    // volume mixer and in capture tools) instead of being started again. A file, not stdin: the
-    // plugin's end of the pipes closes for writing once the first copy has exited (see Detach).
+    // sends the new number, one per line, over a named pipe, so the player keeps running (and
+    // keeps its place in the volume mixer and in capture tools) instead of being started again.
+    // Its own pipe, not stdin: the plugin's end of that one closes for writing once the first
+    // copy has exited (see Detach).
     static volatile int volume = 100;
 
-    static void WatchVolume(object path) {
-        DateTime seen = DateTime.MinValue;
+    static void WatchVolume(object name) {
         while (true) {
             try {
-                DateTime changed = System.IO.File.GetLastWriteTimeUtc((string)path);
-                int v;
-                // A file that doesn't exist has a date long ago, which never counts as newer
-                if (changed > seen && changed.Year > 2000 && int.TryParse(System.IO.File.ReadAllText((string)path).Trim(), out v)) {
-                    volume = Math.Max(0, Math.Min(200, v));
-                    seen = changed;
+                using (System.IO.Pipes.NamedPipeClientStream pipe = new System.IO.Pipes.NamedPipeClientStream(".", (string)name, System.IO.Pipes.PipeDirection.In)) {
+                    pipe.Connect(2000);
+                    using (StreamReader reader = new StreamReader(pipe)) {
+                        string line;
+                        while ((line = reader.ReadLine()) != null) {
+                            int v;
+                            if (int.TryParse(line.Trim(), out v)) volume = Math.Max(0, Math.Min(200, v));
+                        }
+                    }
                 }
             } catch (Exception) { }
-            Thread.Sleep(150);
+            // Not there yet, or closed: try again
+            Thread.Sleep(1000);
         }
     }
 
@@ -328,11 +332,11 @@ static class Player {
         Thread watch = new Thread(WatchOwner);
         watch.IsBackground = true;
         watch.Start(owner);
-        string volumeFile = Environment.GetEnvironmentVariable("VOICESTREAMS_VOLUME_FILE");
-        if (!string.IsNullOrEmpty(volumeFile)) {
+        string volumePipe = Environment.GetEnvironmentVariable("VOICESTREAMS_VOLUME_PIPE");
+        if (!string.IsNullOrEmpty(volumePipe)) {
             Thread volumes = new Thread(WatchVolume);
             volumes.IsBackground = true;
-            volumes.Start(volumeFile);
+            volumes.Start(volumePipe);
         }
         // The plugin stops a player by this id when its person leaves
         try {
