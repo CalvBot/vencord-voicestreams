@@ -39,6 +39,11 @@ interface Running {
     peaks: number[];
     /** Whether the player last saw the recorder taking audio */
     recorderMoving: boolean | null;
+    /** Since the last update: how often the player ran out of audio, and the longest it waited for a frame (ms) */
+    ranOut: number;
+    longestWait: number;
+    /** How much audio the player keeps ahead of the sound card now (ms) */
+    bufferMs: number;
     /** Process id of the player that is actually playing (the detached copy), once it has said so */
     pid: number | null;
     stopped: boolean;
@@ -50,6 +55,8 @@ export interface Status {
     levels: Record<string, number>;
     /** False when the players agree that the recorder has stopped taking audio; null if none can tell yet */
     recorderMoving: boolean | null;
+    /** People whose player ran out of audio (heard as a gap) since the last update, or waited over 150 ms for a frame */
+    gaps: Record<string, { ranOut: number; longestWait: number; bufferMs: number; }>;
 }
 
 /** Holds player.exe and the clips-on and clips-off folders with everyone's app */
@@ -240,7 +247,7 @@ async function start(p: Person, pids: string, device: string) {
         stdio: ["ignore", "pipe", "pipe"],
         env: { ...process.env, VOICESTREAMS_DEVICE: device, VOICESTREAMS_OWNER: String(process.pid), VOICESTREAMS_VOLUME: String(p.volume), VOICESTREAMS_VOLUME_FILE: volumeFile(p.id) },
     });
-    const r: Running = { app: appKey(p), volume: p.volume, args: `${pids}|${device}`, peaks: [], recorderMoving: null, pid: null, stopped: false };
+    const r: Running = { app: appKey(p), volume: p.volume, args: `${pids}|${device}`, peaks: [], recorderMoving: null, ranOut: 0, longestWait: 0, bufferMs: 0, pid: null, stopped: false };
     running.set(p.id, r);
     proc.stdout!.on("data", d => {
         const pid = /^P (\d+)/m.exec(String(d));
@@ -250,6 +257,11 @@ async function start(p: Person, pids: string, device: string) {
         }
         for (const m of String(d).matchAll(/^A ([01])/gm)) r.recorderMoving = m[1] === "1";
         for (const m of String(d).matchAll(/^L (-?\d+)/gm)) r.peaks.push(Number(m[1]));
+        for (const m of String(d).matchAll(/^U (\d+) (\d+) (\d+)/gm)) {
+            r.ranOut += Number(m[1]);
+            r.bufferMs = Number(m[2]);
+            r.longestWait = Math.max(r.longestWait, Number(m[3]));
+        }
         r.peaks.splice(0, Math.max(0, r.peaks.length - 4));
     });
     let stderr = "";
@@ -273,7 +285,7 @@ export async function update(e: IpcMainInvokeEvent, device: string, inCall: Pers
         for (const id of [...running.keys()]) stop(id);
         failedAt.clear();
         lastError = null;
-        return { error: null, levels: {}, recorderMoving: null };
+        return { error: null, levels: {}, recorderMoving: null, gaps: {} };
     }
     await build();
     // The streams are named after the process that hosts the voice engine (this window's renderer)
@@ -305,8 +317,13 @@ export async function update(e: IpcMainInvokeEvent, device: string, inCall: Pers
     const levels: Record<string, number> = {};
     // Only players whose stream is arriving right now (their latest report isn't "no stream")
     for (const [id, r] of running) if (r.peaks.length && r.peaks[r.peaks.length - 1] >= 0) levels[id] = Math.max(...r.peaks);
+    const gaps: Status["gaps"] = {};
+    for (const [id, r] of running) {
+        if (r.ranOut || r.longestWait > 150) gaps[id] = { ranOut: r.ranOut, longestWait: r.longestWait, bufferMs: r.bufferMs };
+        r.ranOut = r.longestWait = 0;
+    }
     const seen = [...running.values()].map(r => r.recorderMoving).filter(m => m != null);
-    return { error, levels, recorderMoving: seen.length ? seen.some(Boolean) : null };
+    return { error, levels, recorderMoving: seen.length ? seen.some(Boolean) : null, gaps };
 }
 
 /** Discord's own window handle, as Discord writes it in a clips source id ("window:<hwnd>"). */

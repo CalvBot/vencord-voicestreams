@@ -22,8 +22,14 @@
 // and VOICESTREAMS_VOLUME, 0 to 200 with 100 = as received (later changes are read from the file
 // named by VOICESTREAMS_VOLUME_FILE). It prints "P <its process id>" once, so it can be stopped by id.
 // Twice a second it prints "L <peak sample value>" so the plugin can tell sound from silence,
-// or "L -1" when no audio arrived at all (no stream, or Discord stopped feeding it), and
-// "A 1" or "A 0" for whether the recorder is taking audio at all.
+// or "L -1" when no audio arrived at all (no stream, or Discord stopped feeding it),
+// "A 1" or "A 0" for whether the recorder is taking audio at all, and
+// "U <times it ran out of audio> <buffer ms> <longest wait for a frame, ms>" for that half second.
+//
+// Frames are 10 ms each but don't arrive evenly (measured in a call: usually 10 ms apart, 27 ms at
+// the 99th percentile, up to 50 ms, more when the PC is busy). The player keeps a buffer of audio
+// ahead of the sound card to ride that out: 60 ms to start with, 20 ms more (up to 160) each time
+// it still runs out, and back down after five quiet minutes. That buffer is the delay it adds.
 
 export const PLAYER_CS = `
 using System;
@@ -64,6 +70,8 @@ static class Player {
     [DllImport("winmm.dll")] static extern uint waveOutOpen(out IntPtr handle, uint id, ref WAVEFORMATEX format, IntPtr callback, IntPtr instance, uint flags);
     [DllImport("winmm.dll")] static extern uint waveOutPrepareHeader(IntPtr handle, IntPtr header, uint size);
     [DllImport("winmm.dll")] static extern uint waveOutWrite(IntPtr handle, IntPtr header, uint size);
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+    [DllImport("avrt.dll", CharSet = CharSet.Unicode)] static extern IntPtr AvSetMmThreadCharacteristicsW(string task, ref uint index);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct STARTUPINFO {
@@ -118,6 +126,14 @@ static class Player {
     const int BUFFER_BYTES = 8192;
     const int FLAGS_OFFSET = 24; // dwFlags inside WAVEHDR (64-bit)
     const int LENGTH_OFFSET = 8;
+    const int BYTES_PER_MS = 192; // 48 kHz, 16 bit, stereo
+    const int MIN_BUFFER_MS = 60;
+    const int MAX_BUFFER_MS = 160;
+    const int BUFFER_STEP_MS = 20;
+    // With less than this left to play when a frame arrives, the next late frame would be heard as a gap
+    const int LOW_MS = 15;
+    // A frame under this (of 32767) is silence, which can be left out unheard
+    const int QUIET_BELOW = 30;
 
     static IntPtr device;
     static readonly IntPtr[] headers = new IntPtr[BUFFERS];
@@ -231,12 +247,29 @@ static class Player {
         return true;
     }
 
-    static int Queued() {
-        int n = 0;
+    // How much audio the sound card still has to play, in ms (the buffer being played counts whole)
+    static int QueuedMs() {
+        int bytes = 0;
         for (int i = 0; i < BUFFERS; i++) {
-            if (((uint)Marshal.ReadInt32(headers[i], FLAGS_OFFSET) & WHDR_INQUEUE) != 0) n++;
+            if (((uint)Marshal.ReadInt32(headers[i], FLAGS_OFFSET) & WHDR_INQUEUE) != 0) bytes += Marshal.ReadInt32(headers[i], LENGTH_OFFSET);
         }
-        return n;
+        return bytes / BYTES_PER_MS;
+    }
+
+    // Windows gives sound a better place in line than normal programs, so a busy PC (a game)
+    // doesn't hold the player up. Without this it ran at normal priority and woke only every
+    // 16 ms or so, however short the sleep it asked for.
+    static void RaisePriority() {
+        try { System.Diagnostics.Process.GetCurrentProcess().PriorityClass = System.Diagnostics.ProcessPriorityClass.AboveNormal; } catch (Exception) { }
+        try { timeBeginPeriod(1); } catch (Exception) { }
+        bool audio = false;
+        try {
+            uint task = 0;
+            audio = AvSetMmThreadCharacteristicsW("Pro Audio", ref task) != IntPtr.Zero;
+        } catch (Exception) { }
+        if (!audio) {
+            try { Thread.CurrentThread.Priority = ThreadPriority.Highest; } catch (Exception) { }
+        }
     }
 
     static void Play(byte[] stereo, int bytes) {
@@ -309,10 +342,15 @@ static class Player {
         byte[] head = new byte[24];
         byte[] pcm = new byte[BUFFER_BYTES];
         byte[] stereo = new byte[BUFFER_BYTES];
-        byte[] cushion = new byte[7680]; // 40 ms of silence
+        byte[] silence = new byte[BUFFER_STEP_MS * BYTES_PER_MS];
         DateTime lastData = DateTime.UtcNow;
         DateTime lastReport = DateTime.UtcNow;
         int peak = -1; // -1 = no audio arrived at all
+        RaisePriority();
+        System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+        int bufferMs = MIN_BUFFER_MS;
+        long lastFrame = -100000, lastRanOut = 0;
+        int ranOut = 0, longestWait = 0, sinceLeftOut = 0;
         while (true) {
             if (view == null && OpenRing(pids, user)) lastData = DateTime.UtcNow;
             uint write = view != null ? view.ReadUInt32(4) : cursor;
@@ -333,10 +371,12 @@ static class Player {
                 lastData = DateTime.UtcNow;
                 if (rate != 48000) continue;
                 if (peak < 0) peak = 0;
+                int framePeak = 0;
                 for (int i = 0; i + 1 < (int)size; i += 2) {
                     int s = Math.Abs((int)(short)(pcm[i] | (pcm[i + 1] << 8)));
-                    if (s > peak) peak = s;
+                    if (s > framePeak) framePeak = s;
                 }
+                if (framePeak > peak) peak = framePeak;
                 // After the peak, so the plugin still sees sound at volume 0
                 int gain = volume;
                 if (gain != 100) {
@@ -360,11 +400,36 @@ static class Player {
                     bytes *= 2;
                     play = stereo;
                 }
-                int queued = Queued();
-                // Ran dry: put a little silence first so the next late frame doesn't click
-                if (queued == 0) Play(cushion, cushion.Length);
-                // Over 250 ms behind: skip this frame to catch up
-                if (queued < 25) Play(play, bytes);
+                long now = clock.ElapsedMilliseconds;
+                // Only while the stream is running: after a pause there is nothing to compare with
+                bool running = now - lastFrame < 1000;
+                if (running && now - lastFrame > longestWait) longestWait = (int)(now - lastFrame);
+                int queued = QueuedMs();
+                if (queued < LOW_MS) {
+                    // (Nearly) nothing left to play. Silence goes in first, to have a full buffer
+                    // again. If the stream was running, this frame came later than the buffer
+                    // covers and was heard as a gap, so the buffer grows.
+                    if (running) {
+                        ranOut++;
+                        bufferMs = Math.Min(MAX_BUFFER_MS, bufferMs + BUFFER_STEP_MS);
+                        lastRanOut = now;
+                    }
+                    for (; queued < bufferMs; queued += BUFFER_STEP_MS) Play(silence, silence.Length);
+                } else if (bufferMs > MIN_BUFFER_MS && now - lastRanOut > 300000) {
+                    bufferMs -= BUFFER_STEP_MS;
+                    lastRanOut = now;
+                }
+                lastFrame = now;
+                sinceLeftOut++;
+                if (queued > bufferMs + 200) {
+                    // Far behind (the sound card runs slower than the sender): leave this frame out
+                } else if (framePeak < QUIET_BELOW && queued > bufferMs + 40 && sinceLeftOut >= 5) {
+                    // More buffered than needed: leave out a silent frame now and then, which
+                    // brings the delay back down without being heard
+                    sinceLeftOut = 0;
+                } else {
+                    Play(play, bytes);
+                }
             }
             // A stopped stream may have been replaced by a new one with the same name
             if (view != null && (DateTime.UtcNow - lastData).TotalSeconds > 2) CloseRing();
@@ -374,11 +439,14 @@ static class Player {
                 try {
                     Console.Out.WriteLine("L " + peak);
                     Console.Out.WriteLine("A " + (RecorderMoving(pids) ? 1 : 0));
+                    Console.Out.WriteLine("U " + ranOut + " " + bufferMs + " " + longestWait);
                     Console.Out.Flush();
                 } catch (Exception) { }
                 peak = -1;
+                ranOut = 0;
+                longestWait = 0;
             }
-            Thread.Sleep(view != null ? 3 : 250);
+            Thread.Sleep(view != null ? 2 : 250);
         }
     }
 }
