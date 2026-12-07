@@ -44,6 +44,8 @@ interface Running {
     /** Since the last update: how often the player ran out of audio, and the longest it waited for a frame (ms) */
     ranOut: number;
     longestWait: number;
+    /** Audio it left out to catch up after frames came late, in ms */
+    leftOut: number;
     /** How much audio the player keeps ahead of the sound card now (ms) */
     bufferMs: number;
     /** Process id of the player that is actually playing (the detached copy), once it has said so */
@@ -63,7 +65,7 @@ export interface Status {
     /** False when the players agree that the recorder has stopped taking audio; null if none can tell yet */
     recorderMoving: boolean | null;
     /** People whose player ran out of audio (heard as a gap) since the last update, or waited over 150 ms for a frame */
-    gaps: Record<string, { ranOut: number; longestWait: number; bufferMs: number; }>;
+    gaps: Record<string, { ranOut: number; longestWait: number; bufferMs: number; leftOut: number; }>;
 }
 
 /** Holds player.exe and the clips-on and clips-off folders with everyone's app */
@@ -257,7 +259,7 @@ async function start(p: Person, pids: string, device: string) {
         stdio: ["ignore", "pipe", "pipe"],
         env: { ...process.env, VOICESTREAMS_DEVICE: device, VOICESTREAMS_OWNER: String(process.pid), VOICESTREAMS_VOLUME: String(p.volume), VOICESTREAMS_VOLUME_FILE: volumeFile(p.id) },
     });
-    const r: Running = { app: appKey(p), volume: p.volume, args: `${pids}|${device}`, peaks: [], recorderMoving: null, streamSince: null, ranOut: 0, longestWait: 0, bufferMs: 0, pid: null, stopped: false };
+    const r: Running = { app: appKey(p), volume: p.volume, args: `${pids}|${device}`, peaks: [], recorderMoving: null, streamSince: null, ranOut: 0, longestWait: 0, leftOut: 0, bufferMs: 0, pid: null, stopped: false };
     running.set(p.id, r);
     proc.stdout!.on("data", d => {
         const pid = /^P (\d+)/m.exec(String(d));
@@ -271,10 +273,11 @@ async function start(p: Person, pids: string, device: string) {
             // Kept once it has started: a muted person sends nothing, and that isn't a lost stream
             if (Number(m[1]) >= 0) r.streamSince ??= Date.now();
         }
-        for (const m of String(d).matchAll(/^U (\d+) (\d+) (\d+)/gm)) {
+        for (const m of String(d).matchAll(/^U (\d+) (\d+) (\d+) (\d+)/gm)) {
             r.ranOut += Number(m[1]);
             r.bufferMs = Number(m[2]);
             r.longestWait = Math.max(r.longestWait, Number(m[3]));
+            r.leftOut += Number(m[4]);
         }
         r.peaks.splice(0, Math.max(0, r.peaks.length - 4));
     });
@@ -339,8 +342,8 @@ export async function update(e: IpcMainInvokeEvent, device: string, inCall: Pers
     }
     const gaps: Status["gaps"] = {};
     for (const [id, r] of running) {
-        if (r.ranOut || r.longestWait > 150) gaps[id] = { ranOut: r.ranOut, longestWait: r.longestWait, bufferMs: r.bufferMs };
-        r.ranOut = r.longestWait = 0;
+        if (r.ranOut || r.longestWait > 150 || r.leftOut) gaps[id] = { ranOut: r.ranOut, longestWait: r.longestWait, bufferMs: r.bufferMs, leftOut: r.leftOut };
+        r.ranOut = r.longestWait = r.leftOut = 0;
     }
     const seen = [...running.values()].map(r => r.recorderMoving).filter(m => m != null);
     return { error, levels, streamFor, recorderMoving: seen.length ? seen.some(Boolean) : null, gaps };

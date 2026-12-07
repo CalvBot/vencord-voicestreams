@@ -24,7 +24,8 @@
 // Twice a second it prints "L <peak sample value>" so the plugin can tell sound from silence,
 // or "L -1" when no audio arrived at all (no stream, or Discord stopped feeding it),
 // "A 1" or "A 0" for whether the recorder is taking audio at all, and
-// "U <times it ran out of audio> <buffer ms> <longest wait for a frame, ms>" for that half second.
+// "U <times it ran out of audio> <buffer ms> <longest wait for a frame, ms> <ms of audio left out to
+// catch up>" for that half second.
 //
 // Frames are 10 ms each but don't arrive evenly (measured in a call: usually 10 ms apart, 27 ms at
 // the 99th percentile, up to 50 ms, more when the PC is busy). The player keeps a buffer of audio
@@ -350,11 +351,15 @@ static class Player {
         System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
         int bufferMs = MIN_BUFFER_MS;
         long lastFrame = -100000, lastRanOut = 0;
-        int ranOut = 0, longestWait = 0, sinceLeftOut = 0;
+        int ranOut = 0, longestWait = 0, sinceLeftOut = 0, leftOutMs = 0;
         while (true) {
             if (view == null && OpenRing(pids, user)) lastData = DateTime.UtcNow;
             uint write = view != null ? view.ReadUInt32(4) : cursor;
             int guard = 0;
+            // Frames that came in since the last look, about 10 ms each. Many at once means they
+            // were held up and then came together: a stall, however long. A person who was only
+            // quiet (muted) starts again with one or two.
+            bool burst = view != null && (write + ringSize - cursor) % ringSize > 40000;
             while (cursor != write && guard++ < 500) {
                 Read(cursor, head, 24);
                 uint len = BitConverter.ToUInt32(head, 0);
@@ -402,7 +407,7 @@ static class Player {
                 }
                 long now = clock.ElapsedMilliseconds;
                 // Only while the stream is running: after a pause there is nothing to compare with
-                bool running = now - lastFrame < 1000;
+                bool running = now - lastFrame < 1000 || (burst && now - lastFrame < 60000);
                 if (running && now - lastFrame > longestWait) longestWait = (int)(now - lastFrame);
                 int queued = QueuedMs();
                 if (queued < LOW_MS) {
@@ -422,7 +427,9 @@ static class Player {
                 lastFrame = now;
                 sinceLeftOut++;
                 if (queued > bufferMs + 200) {
-                    // Far behind (the sound card runs slower than the sender): leave this frame out
+                    // Far behind (frames came late in one go, or the sound card runs slower than
+                    // the sender): leave this frame out, or everything after it would be late
+                    leftOutMs += bytes / BYTES_PER_MS;
                 } else if (framePeak < QUIET_BELOW && queued > bufferMs + 40 && sinceLeftOut >= 5) {
                     // More buffered than needed: leave out a silent frame now and then, which
                     // brings the delay back down without being heard
@@ -439,12 +446,13 @@ static class Player {
                 try {
                     Console.Out.WriteLine("L " + peak);
                     Console.Out.WriteLine("A " + (RecorderMoving(pids) ? 1 : 0));
-                    Console.Out.WriteLine("U " + ranOut + " " + bufferMs + " " + longestWait);
+                    Console.Out.WriteLine("U " + ranOut + " " + bufferMs + " " + longestWait + " " + leftOutMs);
                     Console.Out.Flush();
                 } catch (Exception) { }
                 peak = -1;
                 ranOut = 0;
                 longestWait = 0;
+                leftOutMs = 0;
             }
             Thread.Sleep(view != null ? 2 : 250);
         }

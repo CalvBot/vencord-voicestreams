@@ -204,7 +204,9 @@ function setDiscordSilent(id: string, silent: boolean, already = false) {
             // playing from Discord and their app at once, so it goes in the log.
             const now = c.localVolumes?.[id];
             if (already && now != null && now !== 0) logger.warn(`${nameOf(id)}: Discord's volume for them was ${now} instead of 0, set to 0 again`);
-            c.setLocalVolume(id, 0);
+            // Only when it isn't 0 already: each call is work for Discord's voice engine, and
+            // this runs for every person on every tick
+            if (now !== 0) c.setLocalVolume(id, 0);
         } else {
             // Back to the volume Discord's settings have for them (100 = normal)
             c.setLocalVolume(id, (MediaEngineStore as any).getLocalVolume?.(id) ?? 100);
@@ -316,7 +318,7 @@ async function tick() {
         applySilence(status.levels, status.streamFor ?? {}, new Set(people.map(p => p.id)));
         for (const [id, g] of Object.entries(status.gaps ?? {})) {
             logger.warn(g.ranOut
-                ? `${nameOf(id)}: their app ran out of audio ${g.ranOut}x (waited up to ${g.longestWait} ms for a frame; buffer now ${g.bufferMs} ms)`
+                ? `${nameOf(id)}: their app ran out of audio ${g.ranOut}x (waited up to ${g.longestWait} ms for a frame; buffer now ${g.bufferMs} ms${g.leftOut ? `; left out ${g.leftOut} ms to catch up` : ""})`
                 : `${nameOf(id)}: their audio paused for ${g.longestWait} ms`);
         }
         // Discord sets its own choice again now and then (a setting changed, people merged), which
